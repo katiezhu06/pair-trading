@@ -5,7 +5,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from .backtest import walk_forward_backtest
+from .backtest import build_walk_forward_features, raw_entry_direction, walk_forward_backtest
 from .config import ScannerConfig
 from .data import aligned_matrices
 from .statistics import (
@@ -79,22 +79,12 @@ def _rolling_stability(y: np.ndarray, x: np.ndarray, cfg: ScannerConfig) -> tupl
     return pass_rate, hedge_cv
 
 
-def _current_setup(y: np.ndarray, x: np.ndarray, cfg: ScannerConfig) -> tuple[float, str]:
-    y = y[-cfg.regression_lookback :]
-    x = x[-cfg.regression_lookback :]
-    _, hedge, spread = cointegrating_regression(y, x)
-    recent = spread[-cfg.zscore_lookback :]
-    sd = float(np.std(recent, ddof=1))
-    z = float((spread[-1] - recent.mean()) / sd) if sd > 0 else 0.0
-    if cfg.entry_z <= z < cfg.stop_z:
-        signal = "SHORT_FIRST_LONG_SECOND"
-    elif -cfg.stop_z < z <= -cfg.entry_z:
-        signal = "LONG_FIRST_SHORT_SECOND"
-    elif abs(z) >= cfg.stop_z:
-        signal = "AVOID_EXTREME"
-    else:
-        signal = "WAIT"
-    return z, signal
+def _setup_label(z: float, direction: int, stop: float) -> str:
+    if direction == -1:
+        return "SHORT_FIRST_LONG_SECOND"
+    if direction == 1:
+        return "LONG_FIRST_SHORT_SECOND"
+    return "AVOID_EXTREME" if abs(z) >= stop else "WAIT"
 
 
 def _score(row: pd.Series, cfg: ScannerConfig) -> float:
@@ -131,8 +121,9 @@ def scan_pairs(
 
     rows: list[dict] = []
     for correlation, a, b in candidates:
-        aligned = close[[a, b]].dropna().tail(cfg.formation_days + cfg.validation_days)
-        logs = np.log(aligned.to_numpy(dtype=float))
+        aligned = close[[a, b]].dropna()
+        research = aligned.tail(cfg.formation_days + cfg.validation_days)
+        logs = np.log(research.to_numpy(dtype=float))
         formation_end = max(len(logs) - cfg.validation_days, cfg.formation_days)
         formation = logs[max(0, formation_end - cfg.formation_days) : formation_end]
         alpha, hedge, spread = cointegrating_regression(formation[:, 0], formation[:, 1])
@@ -145,9 +136,16 @@ def scan_pairs(
         _, current_coint_pvalue, _ = cointegration_test(
             logs[current_start:, 0], logs[current_start:, 1], cfg.adf_lags, cfg.require_exact_coint
         )
-        zscore, signal = _current_setup(logs[:, 0], logs[:, 1], cfg)
-        validation_start = max(0, len(logs) - cfg.validation_days - cfg.regression_lookback)
-        bt = walk_forward_backtest(logs[validation_start:, 0], logs[validation_start:, 1], cfg)
+        validation = np.log(aligned.tail(cfg.validation_days + cfg.regression_lookback).to_numpy(dtype=float))
+        bt = walk_forward_backtest(validation[:, 0], validation[:, 1], cfg)
+        if cfg.validation_days:
+            zscore, direction = bt.zscores[-1], bt.entry_directions[-1]
+        else:
+            # A zero-length validation period still has a current setup.
+            latest = np.log(aligned.tail(cfg.regression_lookback + 1).to_numpy(dtype=float))
+            zscore = build_walk_forward_features(latest[:, 0], latest[:, 1], cfg).zscores[-1]
+            direction = raw_entry_direction(zscore, cfg.entry_z, cfg.stop_z)
+        signal = _setup_label(zscore, direction, cfg.stop_z)
         rows.append(
             {
                 "first_symbol": a,

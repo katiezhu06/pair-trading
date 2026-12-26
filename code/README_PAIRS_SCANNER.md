@@ -111,10 +111,17 @@ requires both. Finalist tear sheets include normalized
 prices, rolling z-scores, hedge ratios, cointegration p-values, and walk-forward
 equity. A longer point-in-time dataset is still required before committing capital.
 
-The out-of-sample fields use a rolling regression, one-close signal delay,
-gross-normalized hedge exposure, a 20-day maximum hold, and 7.5 bps one-way
-turnover costs by default. They do not model borrow recalls, locate fees,
-dividend payments on shorts, taxes, market impact, or partial fills.
+The scanner, backtest, and tear sheets score each close against a hedge fit on
+the prior 252 aligned sessions by default. The Z-score uses the mean and sample
+standard deviation of the last 60 spreads in that prior window. The raw entry
+direction assumes a flat book; actual backtest trades depend on the position
+already held. A signal changes the position at the close, so it cannot earn
+the move into that close.
+
+The out-of-sample fields use gross-normalized hedge exposure, a 20-day maximum
+hold, and 7.5 bps one-way turnover costs by default. They do not model borrow
+recalls, locate fees, dividend payments on shorts, taxes, market impact, or
+partial fills.
 
 The consistency analysis uses the full available history after a 252-day
 rolling warm-up. It reports four sequential folds and six variants: the base

@@ -5,32 +5,21 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .backtest import walk_forward_backtest
+from .backtest import build_walk_forward_features, simulate_strategy
 from .config import ScannerConfig
 from .data import aligned_matrices
-from .statistics import cointegrating_regression, cointegration_test
+from .statistics import cointegration_test
 
 
-def _rolling_diagnostics(y: np.ndarray, x: np.ndarray, cfg: ScannerConfig) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    n = len(y)
-    hedges = np.full(n, np.nan)
-    pvalues = np.full(n, np.nan)
-    zscores = np.full(n, np.nan)
-    start = max(cfg.regression_lookback, cfg.zscore_lookback)
-    for t in range(start, n):
-        begin = t - cfg.regression_lookback
-        _, hedge, spread = cointegrating_regression(y[begin:t], x[begin:t])
-        hedges[t] = hedge
-        recent = spread[-cfg.zscore_lookback :]
-        sd = float(np.std(recent, ddof=1))
-        current = y[t] - (y[begin:t].mean() - hedge * x[begin:t].mean()) - hedge * x[t]
-        zscores[t] = (current - recent.mean()) / sd if sd > 0 else 0.0
-        if t % 21 == 0:
-            _, pvalue, _ = cointegration_test(
-                y[begin:t], x[begin:t], cfg.adf_lags, cfg.require_exact_coint
-            )
-            pvalues[t] = pvalue
-    return hedges, pd.Series(pvalues).ffill().to_numpy(), zscores
+def _rolling_coint_pvalues(y: np.ndarray, x: np.ndarray, cfg: ScannerConfig) -> np.ndarray:
+    pvalues = np.full(len(y), np.nan)
+    window = cfg.regression_lookback
+    for t in range(window + (-window % 21), len(y), 21):
+        begin = t - window
+        _, pvalues[t], _ = cointegration_test(
+            y[begin:t], x[begin:t], cfg.adf_lags, cfg.require_exact_coint
+        )
+    return pd.Series(pvalues).ffill().to_numpy()
 
 
 def write_tearsheets(
@@ -53,12 +42,17 @@ def write_tearsheets(
     finalists = ranked.head(cfg.tear_sheet_count)
     for row in finalists.itertuples(index=False):
         a, b = row.first_symbol, row.second_symbol
-        aligned = close[[a, b]].dropna().tail(cfg.formation_days + cfg.validation_days)
+        display_days = cfg.formation_days + cfg.validation_days
+        history = close[[a, b]].dropna().tail(display_days + cfg.regression_lookback)
+        aligned = history.tail(display_days)
         dates = aligned.index
-        logs = np.log(aligned.to_numpy(dtype=float))
-        hedge, pvalue, zscore = _rolling_diagnostics(logs[:, 0], logs[:, 1], cfg)
-        bt = walk_forward_backtest(logs[:, 0], logs[:, 1], cfg)
-        equity = np.cumprod(1.0 + bt.daily_returns)
+        visible = slice(len(history) - len(aligned), None)
+        y, x = np.log(history.to_numpy(dtype=float)).T
+        features = build_walk_forward_features(y, x, cfg)
+        bt = simulate_strategy(features, cfg)
+        hedge, zscore = features.hedges[visible], bt.zscores[visible]
+        pvalue = _rolling_coint_pvalues(y, x, cfg)[visible]
+        equity = np.cumprod(1.0 + bt.daily_returns[visible])
 
         fig, axes = plt.subplots(4, 1, figsize=(12, 12), sharex=True, constrained_layout=True)
         normalized = aligned / aligned.iloc[0] * 100.0
@@ -86,7 +80,7 @@ def write_tearsheets(
         axes[3].set_xlabel("Date")
         status = "QUALIFIED" if row.passes_default_filters else "RESEARCH ONLY"
         fig.suptitle(
-            f"{a} / {b} — {status}\nScore {row.score:.1f} | z {row.current_zscore:.2f} | "
+            f"{a} / {b} — {status}\nScore {row.score:.1f} | z {zscore[-1]:.2f} | "
             f"half-life {row.half_life:.1f}d | q {row.fdr_qvalue:.3f} | OOS Sharpe {row.oos_sharpe:.2f}",
             fontsize=13,
         )

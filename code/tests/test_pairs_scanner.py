@@ -5,6 +5,7 @@ import numpy as np
 from pathlib import Path
 import tempfile
 
+from pairs_scanner.backtest import walk_forward_backtest
 from pairs_scanner.config import ScannerConfig
 from pairs_scanner.demo import make_demo_data
 from pairs_scanner.scanner import scan_pairs
@@ -40,6 +41,48 @@ class StatisticsTests(unittest.TestCase):
 
 
 class ScannerTests(unittest.TestCase):
+    def test_report_and_backtest_score_the_same_close(self):
+        cfg = ScannerConfig(min_history_days=253, formation_days=200, validation_days=1)
+        prices, universe = make_demo_data(days=274)
+        symbols = ["ALFA", "BETA"]
+        prices = prices[prices.symbol.isin(symbols)].copy()
+        closes = prices.pivot(index="date", columns="symbol", values="close")[symbols]
+
+        # Set the close just past the entry threshold using an independent
+        # prior-window fit. Including this close in the fit changes the signal.
+        t = len(closes) - 2
+        y, x = np.log(closes.to_numpy()).T
+        prior = slice(t - cfg.regression_lookback, t)
+        design = np.column_stack((np.ones(cfg.regression_lookback), x[prior]))
+        intercept, hedge = np.linalg.lstsq(design, y[prior], rcond=None)[0]
+        residuals = (y[prior] - design @ [intercept, hedge])[-cfg.zscore_lookback :]
+        expected_z = cfg.entry_z + 0.01
+        y[t] = intercept + hedge * x[t] + residuals.mean() + expected_z * residuals.std(ddof=1)
+        prices.loc[(prices.symbol == "ALFA") & (prices.date == closes.index[t]), "close"] = np.exp(y[t])
+
+        ranked, _ = scan_pairs(prices[prices.date <= closes.index[t]], universe.loc[symbols], cfg)
+        backtest = walk_forward_backtest(y[: t + 1], x[: t + 1], cfg)
+        self.assertAlmostEqual(backtest.zscores[-1], expected_z)
+        self.assertAlmostEqual(ranked.iloc[0].current_zscore, backtest.zscores[-1])
+        self.assertEqual(ranked.iloc[0].setup, "SHORT_FIRST_LONG_SECOND")
+        self.assertEqual(backtest.entry_directions[-1], -1)
+        self.assertAlmostEqual(ranked.iloc[0].oos_total_return, -cfg.one_way_cost_bps / 10_000)
+
+    def test_first_signal_does_not_earn_the_move_into_its_close(self):
+        cfg = ScannerConfig()
+        t = cfg.regression_lookback
+        rng = np.random.default_rng(42)
+        x = 4.5 + rng.normal(0, 0.01, t + 2).cumsum()
+        y = 0.2 + x + rng.normal(0, 0.01, t + 2)
+        y[t] = x[t] + 0.23
+        y[t + 1] = x[t + 1] + 0.2
+
+        backtest = walk_forward_backtest(y, x, cfg)
+        self.assertTrue(np.isnan(backtest.zscores[t - 1]))
+        self.assertEqual(backtest.positions[t], -1)
+        self.assertAlmostEqual(backtest.daily_returns[t], -cfg.one_way_cost_bps / 10_000)
+        self.assertGreater(backtest.daily_returns[t + 1], 0)
+
     def test_demo_finds_known_cointegrated_pair(self):
         prices, universe = make_demo_data()
         cfg = ScannerConfig(min_avg_dollar_volume=1_000_000, top_n=20)

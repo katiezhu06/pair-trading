@@ -26,19 +26,20 @@ class BacktestResult:
     daily_returns: np.ndarray
     positions: np.ndarray
     zscores: np.ndarray
+    entry_directions: np.ndarray
 
 
 def build_walk_forward_features(
     log_y: np.ndarray, log_x: np.ndarray, cfg: ScannerConfig
 ) -> WalkForwardFeatures:
-    """Compute rolling hedge ratios, z-scores, and gross pair returns once."""
+    """Fit on prior closes, then score each current close and its gross pair return."""
     y = np.asarray(log_y, dtype=float)
     x = np.asarray(log_x, dtype=float)
     n = len(y)
     pair_returns = np.zeros(n)
     hedges = np.full(n, np.nan)
     zscores = np.full(n, np.nan)
-    start = max(cfg.regression_lookback, cfg.zscore_lookback) + 1
+    start = cfg.regression_lookback
     for t in range(start, n):
         begin = t - cfg.regression_lookback
         xw, yw = x[begin:t], y[begin:t]
@@ -62,18 +63,28 @@ def build_walk_forward_features(
     return WalkForwardFeatures(pair_returns, hedges, zscores, start)
 
 
+def raw_entry_direction(z: float, entry: float, stop: float) -> int:
+    """Return the entry side for a flat book, independent of filters or holdings."""
+    if entry <= z < stop:
+        return -1
+    if -stop < z <= -entry:
+        return 1
+    return 0
+
+
 def _summarize(
     returns: np.ndarray,
     positions: np.ndarray,
     zscores: np.ndarray,
+    entry_directions: np.ndarray,
     trade_pnls: list[float],
     start: int,
     annualization: int,
 ) -> BacktestResult:
     active = returns[start:]
     if len(active) == 0:
-        return BacktestResult(0, 0, 0, 0, float("nan"), 0, 0, returns, positions, zscores)
-    sd = float(np.std(active, ddof=1))
+        return BacktestResult(0, 0, 0, 0, float("nan"), 0, 0, returns, positions, zscores, entry_directions)
+    sd = float(np.std(active, ddof=1)) if len(active) > 1 else 0.0
     sharpe = float(np.mean(active) / sd * np.sqrt(annualization)) if sd > 0 else 0.0
     curve = np.cumprod(1.0 + active)
     peaks = np.maximum.accumulate(curve)
@@ -93,6 +104,7 @@ def _summarize(
         daily_returns=returns,
         positions=positions,
         zscores=zscores,
+        entry_directions=entry_directions,
     )
 
 
@@ -114,6 +126,7 @@ def simulate_strategy(
     n = len(features.zscores)
     returns = np.zeros(n)
     positions = np.zeros(n)
+    entry_directions = np.zeros(n, dtype=int)
     position = 0
     age = 0
     equity = 1.0
@@ -122,14 +135,13 @@ def simulate_strategy(
 
     for t in range(features.start, n):
         z = features.zscores[t]
+        direction = raw_entry_direction(z, entry, stop)
+        entry_directions[t] = direction
         old_position = position
         if not np.isfinite(z):
             position = 0
         elif position == 0:
-            if entry <= z < stop:
-                position = -1
-            elif -stop < z <= -entry:
-                position = 1
+            position = direction
             if position:
                 age = 0
                 entry_equity = equity
@@ -141,6 +153,7 @@ def simulate_strategy(
                 position = 0
 
         turnover = abs(position - old_position)
+        # The move ending at close t belongs to the position held before that close.
         net_return = old_position * features.pair_returns[t] - turnover * cost_bps / 10_000.0
         returns[t] = net_return
         positions[t] = position
@@ -149,7 +162,8 @@ def simulate_strategy(
             trade_pnls.append(equity / entry_equity - 1.0)
 
     return _summarize(
-        returns, positions, features.zscores.copy(), trade_pnls, features.start, cfg.annualization
+        returns, positions, features.zscores.copy(), entry_directions, trade_pnls,
+        features.start, cfg.annualization,
     )
 
 
